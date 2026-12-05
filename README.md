@@ -525,6 +525,24 @@ Tags are advisory; installation still requires successful MCP validation.
 </details>
 
 <details>
+<summary>Local MCP servers</summary>
+
+An MCP server running on the same machine (for example a personal memory or notes server) can be exposed to the LLM by address, with no Hugging Face Space involved:
+
+```env
+LOCAL_MCP_SERVERS=gbrain=http://127.0.0.1:8792/mcp
+LOCAL_MCP_SERVER_TOKEN_GBRAIN=gbrain_...
+```
+
+Comma-separate several `alias=url` pairs. Only loopback hosts (`127.0.0.1`, `localhost`, `::1`) are accepted and the URL is used as written. Tools are discovered at startup and on profile changes, named `alias__tool`, and enabled for every profile; a server that is not running is skipped with a warning.
+
+A server that requires a token gets it from `LOCAL_MCP_SERVER_TOKEN_<ALIAS>` (alias upper-cased), sent as `Authorization: Bearer`; without the variable no auth header is sent, and the token is never logged. For gbrain, run `gbrain serve --http --port 8792 --surface verbs` (endpoint `http://127.0.0.1:8792/mcp`) and create the token with `gbrain auth create reachy --scopes read`.
+
+The server must expose a Streamable HTTP MCP endpoint. Redirects are not followed, so write the URL exactly as the server expects it.
+
+</details>
+
+<details>
 <summary>Multiple robots on the same subnet</summary>
 
 If you run multiple Reachy Mini daemons on the same network, use:
