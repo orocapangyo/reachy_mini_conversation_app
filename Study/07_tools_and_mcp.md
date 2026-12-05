@@ -42,6 +42,7 @@ sequenceDiagram
 | `tools/tool_constants.py` | `ToolState`, `SystemTool` (`task_status`, `task_cancel`) | 백그라운드 도구 상태 및 항상 활성화되는 시스템 도구 상수 |
 | `mcp_client.py` | `RemoteMcpToolClient`, `RemoteMcpServerConfig`, `RemoteToolSpec` | Streamable HTTP 기반 원격 MCP 도구 탐색 및 호출 |
 | `tool_spaces.py` | `PREINSTALLED_TOOL_SPACE_SPECS`, `install_tool_space()`, `remove_tool_space()` | HF Space 유효성 검증, `installed_tool_spaces.json` 캐시 및 CLI 관리 |
+| `local_mcp_servers.py` | `LocalMcpServer`, `parse_local_mcp_servers()`, `validate_local_mcp_url()`, `discover_local_mcp_tools()` | `LOCAL_MCP_SERVERS` 파싱, 루프백 주소 검사, 로컬 MCP 서버 도구 발견 |
 | `tools/pomodoro_timer.py` | `PomodoroTimer` | 뽀모도로 집중/휴식 비동기 타이머 + `next_action` 체이닝 |
 | `tools/task_status.py`, `task_cancel.py` | `TaskStatus`, `TaskCancel` | 실행 중 백그라운드 작업 경과 시간 조회 및 취소 (`tool_manager` 주입) |
 
@@ -52,10 +53,11 @@ sequenceDiagram
 ### 1. `Tool` 추상 클래스와 동적 레지스트리 (`core_tools.py`)
 - **도구 규약**: 모든 도구는 `Tool`을 상속하며 `name`, `description`, `parameters_schema`(JSON Schema), `needs_response: ClassVar[bool] = True`, 그리고 `async def __call__(self, deps: ToolDependencies, **kwargs) -> dict[str, Any]`를 구현합니다.
 - **예외 격리**: `_dispatch_tool_call()`은 예외를 잡아 `{"error": ...}` 딕셔너리로 변환하므로 단일 도구의 버그가 대화 루프를 죽이지 않습니다(`asyncio.CancelledError`는 `"Tool cancelled"`로 기록).
-- **3대 도구 소스 결합 (`initialize_tools`)**:
+- **4대 도구 소스 결합 (`initialize_tools`)**:
   1. **내장 도구**: 활성 프로필의 `default_tools`(또는 `profile_toolsets.json` 오버라이드) 목록에 있는 `tools/<name>.py` 모듈 + `SystemTool`(`task_status`, `task_cancel`은 프로필 설정과 무관하게 항상 자동 포함).
   2. **외부 도구**: `REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY`에서 폴백 로딩(`AUTOLOAD_EXTERNAL_TOOLS=1`이면 디렉터리 내 모든 유효 `.py` 자동 추가).
   3. **원격 MCP Tool Spaces**: `<alias>__<tool>` 형식의 도구 ID를 `installed_tool_spaces.json` 매니페스트에서 찾아 `RemoteMcpTool` 어댑터로 감싸 등록.
+  4. **로컬 MCP 서버**: `.env`의 `LOCAL_MCP_SERVERS=alias=url[,…]`에 적힌, 같은 PC(127.0.0.1/localhost/::1)에서 실행 중인 MCP 서버에 시작 시 도구 목록을 물어 `<alias>__<tool>`로 등록합니다(`local_mcp_servers.py`). 프로필과 무관하게 켜지고, 서버가 응답하지 않으면 경고만 남깁니다. (PR #14)
 - **시그니처 캐싱 & 충돌 방지**: `_tool_registry_signature()`(프로필, 디렉터리 경로들, autoload 여부, `instance_path`)가 같고 `force=False`이면 재로딩을 생략합니다. 반대로 서로 다른 소스에서 동일한 `Tool.name`이 발견되면 즉시 `RuntimeError`를 발생시켜 모호성을 차단합니다.
 - **로컬 Fast-Path 최적화**: `pollen-robotics/reachy-mini-time-tool`은 `RemoteMcpTool.__call__`에서 원격 HTTP 대신 `_execute_local_time_tool()`을 실행해 1ms 미만으로 응답합니다.
 
