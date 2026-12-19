@@ -14,6 +14,11 @@ Facts saved before categories existed have no entity and read back as user facts
 Each instance gets its own brain under ``GBRAIN_HOME=<data dir>/gbrain`` (GBrain
 appends ``.gbrain``), initialized keyless with PGLite (``init --pglite
 --no-embedding``), so it never touches the user's personal ``~/.gbrain``.
+Pass an :class:`EmbeddingConfig` to initialize it with an embedding model instead.
+
+Every CLI call runs with the brain home as its working directory: GBrain reads a
+``.env`` from the current directory, and the repository's ``.env`` holds the
+app's paid API keys.
 
 Note: GBrain ``forget`` withdraws a claim; remembering the exact same text again
 is refused (``fact_withdrawn``) and ``add_fact`` then returns None.
@@ -29,7 +34,7 @@ import subprocess
 from typing import Any
 from pathlib import Path
 from datetime import datetime
-from dataclasses import dataclass
+from dataclasses import field, dataclass
 from collections.abc import Mapping, Callable, Sequence
 
 from jisu.persona.prompt import format_categorized_prompt
@@ -45,8 +50,12 @@ from jisu.dashboard.constants import (
     GBRAIN_TIMEOUT_ENV,
     GBRAIN_HOME_DIRNAME,
     GBRAIN_FORGET_REASON,
+    GBRAIN_RELEVANCE_KEY,
     GBRAIN_INIT_TIMEOUT_S,
     DEFAULT_GBRAIN_TIMEOUT_S,
+    GBRAIN_EMBEDDING_KEY_ENV,
+    GBRAIN_MIN_RELEVANCE_ENV,
+    GBRAIN_EMBEDDING_KEY_FALLBACK_ENV,
 )
 from jisu.dashboard.memory.base import (
     BackendUnavailableError,
@@ -82,11 +91,27 @@ CommandRunner = Callable[[Sequence[str], Mapping[str, str], float], CommandResul
 
 @dataclass(frozen=True)
 class NativeSearch:
-    """GBrain's own ranking for one question, without the local fallback."""
+    """GBrain's ranking for one question (after ``min_relevance``), without the local fallback."""
 
     facts: list[CategorizedFact]
     # ``facts_degraded.reason`` from GBrain (e.g. ``no_query_terms``), "" when not degraded.
     degraded_reason: str = ""
+    # Fact id -> GBrain relevance (cosine similarity + term share [+ 0.1 dated]) for the facts above.
+    scores: dict[str, float] = field(default_factory=dict)
+    # Facts GBrain returned but ``min_relevance`` dropped.
+    dropped: int = 0
+
+
+@dataclass(frozen=True)
+class EmbeddingConfig:
+    """Embedding model a brain is initialized with (fixed for the brain's lifetime)."""
+
+    model: str
+    dimensions: int
+
+    def init_args(self) -> list[str]:
+        """``gbrain init`` flags selecting this model."""
+        return ["--embedding-model", self.model, "--embedding-dimensions", str(self.dimensions)]
 
 
 class GBrainCallError(RuntimeError):
@@ -94,10 +119,16 @@ class GBrainCallError(RuntimeError):
 
 
 def run_command(args: Sequence[str], env: Mapping[str, str], timeout_s: float) -> CommandResult:
-    """Run a command and capture its output (default :data:`CommandRunner`)."""
+    """Run a command and capture its output (default :data:`CommandRunner`).
+
+    Runs inside ``env["GBRAIN_HOME"]`` when that folder exists, so GBrain never
+    picks up a ``.env`` from the caller's working directory.
+    """
+    home = env.get("GBRAIN_HOME", "")
     completed = subprocess.run(
         list(args),
         env=dict(env),
+        cwd=home if home and os.path.isdir(home) else None,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -209,6 +240,35 @@ def resolve_gbrain_binary(configured: str) -> str:
     return configured
 
 
+def find_embedding_key(dotenv_path: Path | None = None) -> tuple[str, str] | None:
+    """Find the Google key GBrain's embedding model needs: ``(key, where it came from)`` or None.
+
+    Order: ``GOOGLE_GENERATIVE_AI_API_KEY``, then the app's ``GEMINI_API_KEY``,
+    each from the environment first and then from ``dotenv_path`` (only these
+    two names are read from that file). The source names the variable, never the value.
+    """
+    names = (GBRAIN_EMBEDDING_KEY_ENV, GBRAIN_EMBEDDING_KEY_FALLBACK_ENV)
+    for name in names:
+        value = os.getenv(name, "").strip()
+        if value:
+            return value, f"환경변수 {name}"
+    if dotenv_path is not None and dotenv_path.is_file():
+        from dotenv import dotenv_values
+
+        values = dotenv_values(dotenv_path)
+        for name in names:
+            value = (values.get(name) or "").strip()
+            if value:
+                return value, f"{dotenv_path} 의 {name}"
+    return None
+
+
+def resolve_embedding_key(dotenv_path: Path | None = None) -> str | None:
+    """Return just the key from :func:`find_embedding_key`."""
+    found = find_embedding_key(dotenv_path)
+    return found[0] if found else None
+
+
 def _error_detail(payload: Mapping[str, Any]) -> str:
     """Render a GBrain error envelope (``{error, code, message}``) as ``code: message``."""
     code = payload.get("code") or payload.get("error")
@@ -216,6 +276,26 @@ def _error_detail(payload: Mapping[str, Any]) -> str:
     if message:
         return f"{code}: {message}" if code else str(message)
     return str(code)
+
+
+def default_min_relevance() -> float | None:
+    """``$JISU_GBRAIN_MIN_RELEVANCE`` as a float, or None when unset or not a number."""
+    raw = os.getenv(GBRAIN_MIN_RELEVANCE_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning("%s=%r is not a number; no relevance floor is applied", GBRAIN_MIN_RELEVANCE_ENV, raw)
+        return None
+
+
+def _relevance(value: object) -> float | None:
+    if isinstance(value, Mapping):
+        value = value.get(GBRAIN_RELEVANCE_KEY)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
 
 
 def _default_timeout_s() -> float:
@@ -241,12 +321,22 @@ class GBrainMemoryBackend:
         home: Path | None = None,
         timeout_s: float | None = None,
         require_ready: bool = True,
+        embedding: EmbeddingConfig | None = None,
+        extra_env: Mapping[str, str] | None = None,
+        min_relevance: float | None = None,
     ) -> None:
         """Bind to one brain; raise :class:`BackendUnavailableError` if it is not usable.
 
         ``require_ready=False`` skips the binary/initialization checks (used to run
-        :meth:`initialize` from the dashboard).
+        :meth:`initialize` from the dashboard). ``embedding`` only matters for
+        :meth:`initialize`; ``extra_env`` is added to every call's environment
+        (e.g. the embedding API key). ``min_relevance`` drops question-ranked
+        facts whose GBrain relevance is below it (default ``$JISU_GBRAIN_MIN_RELEVANCE``,
+        none when unset); listing facts is never filtered.
         """
+        self.min_relevance = min_relevance if min_relevance is not None else default_min_relevance()
+        self.embedding = embedding
+        self._extra_env = dict(extra_env or {})
         self._runner: CommandRunner = runner or run_command
         configured = binary or os.getenv(GBRAIN_BIN_ENV, "").strip() or DEFAULT_GBRAIN_BIN
         self._binary = configured if runner is not None else resolve_gbrain_binary(configured)
@@ -293,14 +383,20 @@ class GBrainMemoryBackend:
         return result.stdout.strip() if result.returncode == 0 else ""
 
     def initialize(self) -> str:
-        """Create the keyless PGLite brain (idempotent). Return the CLI output."""
+        """Create the PGLite brain (idempotent), keyless unless :attr:`embedding` is set. Return the CLI output."""
         self.home.mkdir(parents=True, exist_ok=True)
+        embedding_args = self.embedding.init_args() if self.embedding else ["--no-embedding"]
+        logger.info(
+            "gbrain init: %s (%s)",
+            self.home,
+            f"임베딩 {self.embedding.model}" if self.embedding else "임베딩 없음",
+        )
         result = self._runner(
             [
                 self._binary,
                 "init",
                 "--pglite",
-                "--no-embedding",
+                *embedding_args,
                 "--search-mode",
                 GBRAIN_SEARCH_MODE,
                 "--non-interactive",
@@ -318,6 +414,7 @@ class GBrainMemoryBackend:
 
     def _env(self) -> dict[str, str]:
         env = {key: value for key, value in os.environ.items() if key not in _ISOLATION_DROPPED_ENV}
+        env.update(self._extra_env)
         env["GBRAIN_HOME"] = str(self.home)
         # gbrain is a `#!/usr/bin/env bun` script: make sure bun resolves even when the
         # dashboard was started from a shell whose PATH lacks ~/.bun/bin.
@@ -352,6 +449,9 @@ class GBrainMemoryBackend:
             raise GBrainCallError(f"gbrain {op} error: {_error_detail(payload)[:500]}")
         return payload
 
+    def close(self) -> None:
+        """Release resources; the CLI backend holds none."""
+
     @staticmethod
     def _facts_from_payload(payload: Mapping[str, Any]) -> list[CategorizedFact]:
         raw_facts = payload.get("facts")
@@ -370,6 +470,7 @@ class GBrainMemoryBackend:
     def search_native(self, query: str, limit: int) -> NativeSearch:
         """GBrain's own relevance ranking only (no local fallback); raises :class:`GBrainCallError`.
 
+        Facts under :attr:`min_relevance` are dropped (counted in ``dropped``).
         Used by the memory benchmark to measure what the fallback adds.
         """
         question = normalize_memory_text(query)
@@ -378,7 +479,34 @@ class GBrainMemoryBackend:
         payload = self.call("recall", {"question": question, "limit": limit})
         degraded = payload.get("facts_degraded")
         reason = degraded.get("reason") if isinstance(degraded, Mapping) else None
-        return NativeSearch(facts=self._facts_from_payload(payload), degraded_reason=str(reason or ""))
+        raw_facts = payload.get("facts")
+        kept: list[CategorizedFact] = []
+        scores: dict[str, float] = {}
+        dropped = 0
+        for item in raw_facts if isinstance(raw_facts, list) else []:
+            fact = categorized_from_wire(item)
+            if fact is None:
+                continue
+            score = _relevance(item)
+            if self.min_relevance is not None and score is not None and score < self.min_relevance:
+                dropped += 1
+                continue
+            kept.append(fact)
+            if score is not None:
+                scores[fact.fact.id] = score
+        return NativeSearch(facts=kept, degraded_reason=str(reason or ""), scores=scores, dropped=dropped)
+
+    def search_scored(self, query: str, limit: int) -> NativeSearch:
+        """Search like the app, with scores: :meth:`search_native`, then local keywords when it is empty.
+
+        Keyword fallback results carry no score. Raises :class:`GBrainCallError`.
+        """
+        found = self.search_native(query, limit)
+        if found.facts:
+            return found
+        question = normalize_memory_text(query)
+        fallback = _categorized_keyword_search(self.list_categorized(), question, limit) if question else []
+        return NativeSearch(facts=fallback, degraded_reason=found.degraded_reason, dropped=found.dropped)
 
     def _recall(self, params: Mapping[str, Any]) -> list[MemoryFact]:
         return [item.fact for item in self._recall_categorized(params)]
@@ -428,17 +556,7 @@ class GBrainMemoryBackend:
         most Korean queries ("매운 음식") return nothing. When GBrain finds no
         fact, fall back to :func:`keyword_search` over the stored facts.
         """
-        question = normalize_memory_text(query)
-        if not question or limit <= 0:
-            return []
-        try:
-            ranked = self._recall({"question": question, "limit": limit})
-        except GBrainCallError as exc:
-            logger.warning("GBrain search failed: %s", exc)
-            return []
-        if ranked:
-            return ranked
-        return keyword_search(self.list_facts(), question, limit)
+        return [item.fact for item in self.search_categorized(query, limit)]
 
     def format_for_prompt(self) -> str:
         """Render the facts as category sections (persona, promises, user)."""
@@ -496,18 +614,12 @@ class GBrainMemoryBackend:
         return match
 
     def search_categorized(self, query: str, limit: int) -> list[CategorizedFact]:
-        """Relevance-ranked recall with categories, with the same local fallback as :meth:`search`."""
-        question = normalize_memory_text(query)
-        if not question or limit <= 0:
-            return []
+        """Relevance-ranked recall with categories (after ``min_relevance``), with the same local fallback as :meth:`search`."""
         try:
-            ranked = self._recall_categorized({"question": question, "limit": limit})
+            return self.search_scored(query, limit).facts
         except GBrainCallError as exc:
             logger.warning("GBrain search failed: %s", exc)
             return []
-        if ranked:
-            return ranked
-        return _categorized_keyword_search(self.list_categorized(), question, limit)
 
 
 def ensure_brain_initialized(
